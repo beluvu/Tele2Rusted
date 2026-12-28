@@ -1,0 +1,13 @@
+/target/
+*.exe
+*.msi
+*.pdb
+*.log
+*.session*
+*.bin
+.env*
+/cache/
+/config.json
+/.apikey*
+/rclone.conf
+

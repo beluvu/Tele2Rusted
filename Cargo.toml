@@ -1,0 +1,25 @@
+[package]
+name = "tele2rusted"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+grammers-client = {version="0.12",default-features=false}
+grammers-mtsender = "0.12"
+grammers-session = { version = "0.12", default-features = false,features=["serde"] }
+tokio = { version="1", features=["full"] }
+serde = {version="1", features=["derive"]}
+serde_json="1"
+rpassword="7"
+chacha20poly1305="0.10"
+argon2="0.5"
+zeroize="1"
+axum="0.8"
+percent-encoding="2"
+httpdate="1"
+base64="0.22"
+subtle="2"
+async-stream="0.3"
+http-body-util="0.1"
