@@ -21,7 +21,11 @@ pub fn secret(label: &str) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(rpassword::prompt_password(label)?))
 }
 
-async fn login(path: &Path, password: &str) -> Result<Client> {
+async fn login(
+    path: &Path,
+    password: &str,
+    gui: Option<&crate::bridge::Login>,
+) -> Result<(Client, Option<Vec<u8>>)> {
     let mut data = SessionData::default();
     let saved = path.try_exists()?;
     let api: i32 = if saved {
@@ -31,11 +35,17 @@ async fn login(path: &Path, password: &str) -> Result<Client> {
         data.home_dc = dc.id;
         data.dc_options.insert(dc.id, dc);
         id
+    } else if let Some(g) = gui {
+        g.api
     } else {
         secret("Telegram API ID: ")?.trim().parse()?
     };
     let session = Arc::new(MemorySession::from(data));
-    let SenderPool { runner, handle, .. } = SenderPool::new(session.clone(), api);
+    let SenderPool {
+        runner,
+        handle,
+        mut updates,
+    } = SenderPool::new(session.clone(), api);
     tokio::spawn(runner.run());
     let c = Client::new(handle);
     if !c.is_authorized().await? {
@@ -43,29 +53,58 @@ async fn login(path: &Path, password: &str) -> Result<Client> {
             !saved,
             "Session revoked. Move session.bin aside and sign in again."
         );
-        let hash = secret("API hash: ")?;
-        let phone = secret("Phone (+...): ")?;
-        let token = c.request_login_code(phone.trim(), hash.trim()).await?;
-        let code = secret("Login code: ")?;
-        match c.sign_in(&token, code.trim()).await {
-            Err(SignInError::PasswordRequired(t)) => {
-                let pw = secret("Telegram 2FA: ")?;
-                c.check_password(t, pw.as_str()).await?;
+        let hash = if let Some(g) = gui {
+            g.hash.clone()
+        } else {
+            secret("API hash: ")?
+        };
+        if let Some(g) = gui.filter(|g| g.qr) {
+            crate::qr::authorize(&c, &session, api, &hash, g, &mut updates).await?;
+        } else {
+            let phone = if let Some(g) = gui {
+                g.phone.clone()
+            } else {
+                secret("Phone (+...): ")?
+            };
+            let token = c.request_login_code(phone.trim(), hash.trim()).await?;
+            let code = if let Some(g) = gui {
+                g.ask(crate::bridge::Step::Code).await?
+            } else {
+                secret("Login code: ")?
+            };
+            match c.sign_in(&token, code.trim()).await {
+                Err(SignInError::PasswordRequired(t)) => {
+                    let pw = if let Some(g) = gui {
+                        g.ask(crate::bridge::Step::Password).await?
+                    } else {
+                        secret("Telegram 2FA: ")?
+                    };
+                    c.check_password(t, pw.as_str()).await?;
+                }
+                Err(e) => return Err(e.into()),
+                Ok(_) => {}
             }
-            Err(e) => return Err(e.into()),
-            Ok(_) => {}
         }
     }
     if !saved {
+        ensure!(c.is_authorized().await?, "Not authorized");
         let dc = session.dc_option(session.home_dc_id()?)?.context("No DC")?;
         let raw = Zeroizing::new(serde_json::to_vec(&(api, dc))?);
         let bytes = Vault::new(password, random())?.seal(b"session", &raw)?;
-        use std::io::Write;
+        return Ok((c, Some(bytes)));
+    }
+    Ok((c, None))
+}
+
+// Only persist a fresh session once the passphrase has unlocked the remote disk.
+fn save_session(path: &Path, pending: Option<Vec<u8>>) -> Result<()> {
+    use std::io::Write;
+    if let Some(bytes) = pending {
         let mut f = std::fs::File::create_new(path)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
     }
-    Ok(c)
+    Ok(())
 }
 async fn find(c: &Client) -> Result<Option<PeerRef>> {
     let mut dialogs = c.iter_dialogs();
@@ -206,17 +245,34 @@ impl Cloud {
         init: bool,
         snapshot: Option<i32>,
         history: bool,
+        gui: Option<&crate::bridge::Login>,
     ) -> Result<(Self, Index, i32)> {
-        let pass = secret("Disk passphrase (12+ characters): ")?;
+        let pass = if let Some(g) = gui {
+            g.pass.clone()
+        } else {
+            secret("Disk passphrase (12+ characters): ")?
+        };
         ensure!(pass.chars().count() >= 12, "Use a longer passphrase");
-        if init || !path.try_exists()? {
+        if gui.is_none() && (init || !path.try_exists()?) {
             ensure!(
                 pass == secret("Repeat disk passphrase: ")?,
                 "Passwords differ"
             )
         }
-        let c = login(path, &pass).await?;
+        let (c, pending) = login(path, &pass, gui).await?;
+        if let Some(g) = gui {
+            g.emit(crate::bridge::Event::Progress(
+                "Поиск закрытого канала…".into(),
+            ))
+        }
         let mut p = find(&c).await?;
+        let mut init = init;
+        if p.is_none()
+            && let Some(g) = gui
+        {
+            g.ask(crate::bridge::Step::Create).await?;
+            init = true;
+        }
         if p.is_none() && init {
             c.invoke(&tl::functions::channels::CreateChannel {
                 broadcast: true,
@@ -253,6 +309,13 @@ impl Cloud {
             Some(id) => Some(id),
             None => remote.head().await?,
         };
+        if !init
+            && head.is_none()
+            && let Some(g) = gui
+        {
+            g.ask(crate::bridge::Step::Create).await?;
+            init = true
+        }
         if init {
             ensure!(head.is_none(), "Already initialized");
             ensure!(
@@ -270,12 +333,14 @@ impl Cloud {
             };
             let index = Index::default();
             let id = cloud.commit(&index, None).await?;
+            save_session(path, pending)?;
             return Ok((cloud, index, id));
         }
         let id = head.context("Index missing")?;
         let b = remote.download(id).await?;
         let vault = Vault::from_header(&pass, &b)?;
         let index = serde_json::from_slice(&vault.open(b"index-v1", &b)?)?;
+        save_session(path, pending)?;
         Ok((
             Self {
                 remote: Backend::Telegram(remote),
@@ -284,6 +349,46 @@ impl Cloud {
             index,
             id,
         ))
+    }
+    pub async fn revision(&self, id: Option<i32>) -> Result<(Index, i32)> {
+        let id = match id {
+            Some(n) => n,
+            None => self.remote.head().await?.context("Index missing")?,
+        };
+        let b = self.remote.download(id).await?;
+        Ok((
+            serde_json::from_slice(&self.vault.open(b"index-v1", &b)?)?,
+            id,
+        ))
+    }
+    pub async fn versions(&self) -> Result<Vec<(i32, String)>> {
+        match &self.remote {
+            Backend::Telegram(r) => {
+                let mut it = r.c.iter_messages(r.p);
+                let mut rows = Vec::new();
+                while let Some(m) = it.next().await? {
+                    if m.text() == MARK {
+                        rows.push((m.id(), m.date().to_string()));
+                        if rows.len() == 50 {
+                            break;
+                        }
+                    }
+                }
+                Ok(rows)
+            }
+            #[cfg(test)]
+            Backend::Memory(_) => Ok(vec![]),
+        }
+    }
+    pub async fn sign_out(&self) -> Result<()> {
+        match &self.remote {
+            Backend::Telegram(r) => {
+                r.c.sign_out().await?;
+            }
+            #[cfg(test)]
+            Backend::Memory(_) => {}
+        }
+        Ok(())
     }
     pub async fn commit(&self, index: &Index, base: Option<i32>) -> Result<i32> {
         let bytes = self.vault.seal(b"index-v1", &serde_json::to_vec(index)?)?;

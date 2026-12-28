@@ -1,7 +1,12 @@
+#![cfg_attr(all(windows, not(feature = "console")), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
+mod art;
+mod bridge;
 mod cloud;
 mod dav;
+mod gui;
 mod index;
+mod qr;
 mod vault;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -14,7 +19,7 @@ use tokio::{
     sync::{Mutex, RwLock, Semaphore},
 };
 
-const USAGE: &str = "Tele2Rusted 0.1 • encrypted Telegram drive
+const USAGE: &str = "Tele2Rusted 0.2 • encrypted Telegram drive
   tele2rusted init
   tele2rusted mount T: [--cache]
   tele2rusted history
@@ -30,6 +35,9 @@ fn letter(s: &str) -> bool {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if args.is_empty() || args == ["--login"] {
+        return gui::run();
+    }
     let command = args.first().map_or("", String::as_str);
     if matches!(command, "" | "--help" | "-h") {
         println!("{USAGE}");
@@ -79,6 +87,7 @@ async fn main() -> Result<()> {
         command == "init",
         snapshot,
         command == "history",
+        None,
     )
     .await?;
     if command == "init" {
@@ -113,7 +122,7 @@ async fn main() -> Result<()> {
     let host = socket.local_addr()?.to_string();
     let token = URL_SAFE_NO_PAD.encode(vault::random::<32>());
     let drive = Arc::new(dav::Drive {
-        cloud,
+        cloud: Arc::new(cloud),
         readonly: snapshot.is_some(),
         host: host.clone(),
         auth: format!("Bearer {token}"),
@@ -123,38 +132,15 @@ async fn main() -> Result<()> {
     });
     let app = axum::Router::new().fallback(dav::handle).with_state(drive);
     let server = tokio::spawn(async move { axum::serve(socket, app).await });
-    let mut child = client(&exe, &host, &token);
-    child.args([
-        "mount",
-        "t2r:",
+    let mut child = mount_command(
+        &exe,
+        &host,
+        &token,
         &args[1],
-        "--config",
-        "NUL",
-        "--volname",
-        "Tele2Rusted",
-        "--dir-cache-time",
-        "10s",
-        "--timeout",
-        "30m",
-        "--vfs-cache-mode",
-    ]);
-    if snapshot.is_some() {
-        child.args(["off", "--read-only"]);
-    } else if args.len() == 3 {
-        child.args([
-            "writes",
-            "--vfs-cache-max-size",
-            "2G",
-            "--vfs-cache-max-age",
-            "10m",
-        ]);
-        child.arg("--cache-dir").arg(
-            dir.join("cache")
-                .join(URL_SAFE_NO_PAD.encode(vault::random::<16>())),
-        );
-    } else {
-        child.arg("off");
-    }
+        snapshot.is_some(),
+        args.len() == 3,
+        &dir,
+    );
     let mut mount = child.kill_on_drop(true).spawn()?;
     println!(
         "Starting {} • Wait for writes to finish before pressing Ctrl+C.",
@@ -194,3 +180,48 @@ fn client(exe: &std::path::Path, host: &str, token: &str) -> Command {
 }
 #[cfg(test)]
 mod integration;
+
+fn mount_command(
+    exe: &std::path::Path,
+    host: &str,
+    token: &str,
+    letter: &str,
+    snapshot: bool,
+    cache: bool,
+    dir: &std::path::Path,
+) -> Command {
+    let mut child = client(exe, host, token);
+    child.args([
+        "mount",
+        "t2r:",
+        letter,
+        "--config",
+        "NUL",
+        "--volname",
+        "Tele2Rusted",
+        "--dir-cache-time",
+        "10s",
+        "--timeout",
+        "30m",
+        "--vfs-cache-mode",
+    ]);
+    if snapshot {
+        child.args(["off", "--read-only"]);
+    } else if cache {
+        child.args([
+            "writes",
+            "--vfs-cache-max-size",
+            "2G",
+            "--vfs-cache-max-age",
+            "10m",
+        ]);
+        child.arg("--cache-dir").arg(
+            dir.join("cache")
+                .join(URL_SAFE_NO_PAD.encode(vault::random::<16>())),
+        );
+    } else {
+        child.arg("off");
+    }
+
+    child
+}

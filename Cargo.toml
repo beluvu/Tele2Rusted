@@ -1,6 +1,6 @@
 [package]
 name = "tele2rusted"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 
@@ -23,3 +23,9 @@ base64="0.22"
 subtle="2"
 async-stream="0.3"
 http-body-util="0.1"
+eframe = { version = "0.31.1", default-features = false, features = ["glow","default_fonts"] }
+qrcode = {version = "0.14",default-features = false}
+
+[features]
+console=[]
+

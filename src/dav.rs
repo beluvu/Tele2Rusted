@@ -14,7 +14,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex, RwLock, Semaphore};
 
 pub struct Drive {
-    pub cloud: Cloud,
+    pub cloud: Arc<Cloud>,
     pub host: String,
     pub auth: String,
     pub version: RwLock<(Index, i32)>,

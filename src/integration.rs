@@ -7,7 +7,7 @@ use axum::{
 
 async fn disk(host: String) -> Arc<dav::Drive> {
     Arc::new(dav::Drive {
-        cloud: Cloud::mock().await,
+        cloud: Arc::new(Cloud::mock().await),
         host,
         auth: "Bearer test".into(),
         version: RwLock::new((Index::new(), 1)),
